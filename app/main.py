@@ -8,6 +8,7 @@ import urllib.parse
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -33,9 +34,12 @@ app = FastAPI(title="S3-lite")
 @app.on_event("startup")
 def startup():
     wait_for_db()
-    Base.metadata.create_all(bind=engine)
     wait_for_s3()
-    ensure_bucket_exists()
+    # The server processes start together, so they take turns creating tables and the bucket.
+    with engine.begin() as conn:
+        conn.execute(select(func.pg_advisory_xact_lock(1)))
+        Base.metadata.create_all(bind=conn)
+        ensure_bucket_exists()
 
 
 @app.get("/health")
@@ -90,7 +94,7 @@ def presign_object(
 
 
 @app.put("/buckets/{bucket_name}/objects/{object_key:path}", response_model=ObjectOut)
-async def upload_object(
+def upload_object(
     request: Request,
     bucket_name: str,
     object_key: str,
@@ -107,6 +111,10 @@ async def upload_object(
     if not bucket:
         raise HTTPException(status_code=404, detail="Bucket not found")
 
+    # Uploads to the same key take turns, so the blob and its row always match.
+    locator = object_locator(bucket.name, object_key)
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(locator, 0))))
+
     existing = (
         db.query(Object)
         .filter(Object.bucket_id == bucket.id, Object.object_key == object_key)
@@ -121,7 +129,7 @@ async def upload_object(
 
     with tempfile.NamedTemporaryFile() as tmp:
         while True:
-            chunk = await file.read(1024 * 1024)
+            chunk = file.file.read(1024 * 1024)
             if not chunk:
                 break
             sha.update(chunk)
@@ -131,11 +139,13 @@ async def upload_object(
         tmp.flush()
         tmp.seek(0)
 
-        s3 = s3_client()
-        locator = object_locator(bucket.name, object_key)
-        s3.upload_fileobj(tmp, MINIO_BUCKET, locator, ExtraArgs={"ContentType": content_type})
-
-    checksum = sha.hexdigest()
+        checksum = sha.hexdigest()
+        s3_client().upload_fileobj(
+            tmp,
+            MINIO_BUCKET,
+            locator,
+            ExtraArgs={"ContentType": content_type, "Metadata": {"sha256": checksum}},
+        )
 
     if existing is None:
         obj = Object(
@@ -197,7 +207,11 @@ def head_object(
 
 @app.get("/buckets/{bucket_name}/objects/{object_key:path}")
 def download_object(
-    bucket_name: str, object_key: str, db: Session = Depends(get_db), _=Depends(authorize)
+    bucket_name: str,
+    object_key: str,
+    # "function" frees the connection before streaming, so slow downloads don't hold one.
+    db: Session = Depends(get_db, scope="function"),
+    _=Depends(authorize),
 ):
     bucket = db.query(Bucket).filter(Bucket.name == bucket_name).one_or_none()
     if not bucket:
@@ -211,10 +225,11 @@ def download_object(
     if not obj:
         raise HTTPException(status_code=404, detail="Object not found")
 
-    s3 = s3_client()
     locator = object_locator(bucket.name, object_key)
-    resp = s3.get_object(Bucket=MINIO_BUCKET, Key=locator)
+    resp = s3_client().get_object(Bucket=MINIO_BUCKET, Key=locator)
     body = resp["Body"]
+    # Describe the blob being sent, which may be newer than the row read above.
+    checksum = resp["Metadata"].get("sha256", obj.checksum_sha256)
 
     def iter_chunks():
         for chunk in body.iter_chunks(chunk_size=1024 * 1024):
@@ -222,11 +237,11 @@ def download_object(
                 yield chunk
 
     headers = {
-        "Content-Length": str(obj.size),
-        "ETag": obj.checksum_sha256,
-        "X-Checksum-Sha256": obj.checksum_sha256,
+        "Content-Length": str(resp["ContentLength"]),
+        "ETag": checksum,
+        "X-Checksum-Sha256": checksum,
     }
-    return StreamingResponse(iter_chunks(), media_type=obj.content_type, headers=headers)
+    return StreamingResponse(iter_chunks(), media_type=resp["ContentType"], headers=headers)
 
 
 @app.delete("/buckets/{bucket_name}/objects/{object_key:path}", status_code=204)
