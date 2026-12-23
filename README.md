@@ -2,7 +2,7 @@
 
 # ☁️ S3-lite Object Storage
 
-### A Lightweight S3-Compatible Object Storage Service
+### A Lightweight S3-Style Object Storage Service
 
 [![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -12,7 +12,7 @@
 [![CI](https://github.com/sasidharappalla/s3lite/actions/workflows/ci.yml/badge.svg)](https://github.com/sasidharappalla/s3lite/actions/workflows/ci.yml)
 
 <p align="center">
-  <strong>S3-Compatible API</strong> · <strong>Presigned URLs</strong> · <strong>SHA-256 Integrity</strong> · <strong>1,000+ Concurrent Ops</strong>
+  <strong>S3-Style REST API</strong> · <strong>Presigned URLs</strong> · <strong>SHA-256 Integrity</strong> · <strong>1,000 Concurrent Clients</strong>
 </p>
 
 ---
@@ -21,9 +21,9 @@
 
 ## 🎯 What is S3-lite?
 
-S3-lite is a **local Storage-as-a-Service** stack that implements core AWS S3 functionality. It uses PostgreSQL for bucket/object metadata management and MinIO as an S3-compatible blob store — all packaged as a single `docker compose up` deployment.
+S3-lite is a **local Storage-as-a-Service** stack that implements the core ideas of AWS S3 behind its own REST API (AWS SDKs can't connect to it directly). It uses PostgreSQL for bucket/object metadata management and MinIO as an S3-compatible blob store — all packaged as a single `docker compose up` deployment.
 
-Perfect for local development, testing S3 integrations, or learning how object storage systems work under the hood.
+Perfect for local development or learning how object storage systems work under the hood.
 
 ## 🏗️ Architecture
 
@@ -41,29 +41,28 @@ Perfect for local development, testing S3 integrations, or learning how object s
               │             │          │ (S3-compat.)  │
               │ • Buckets   │          │               │
               │ • Objects   │          │ • Binary data │
-              │ • API Keys  │          │ • Versioning  │
+              │ • Checksums │          │ • Checksums   │
               └─────────────┘          └──────────────┘
 ```
 
 ## ✨ Features
 
 ### Storage Operations
-- **Bucket management** — create, list, delete buckets
-- **Object CRUD** — upload, download, list, delete objects with prefix filtering
-- **Safe overwrite semantics** — version-aware object replacement
-- **ETag & HEAD metadata** — standard S3-compatible object metadata
+- **Bucket management** — create and list buckets
+- **Object CRUD** — upload, download, list, delete objects
+- **Safe overwrites** — simultaneous uploads to one key take turns, and downloads always match their checksum
+- **ETag & HEAD metadata** — size and checksum without downloading
 
 ### Security
 - **API-key authentication** — secure access control for all endpoints
 - **HMAC presigned URLs** — time-bound GET/PUT URLs for temporary access
-- **SHA-256 integrity checks** — content validation on every upload
-- **Zero unauthorized access** incidents during load testing
+- **SHA-256 checksums** — computed on every upload and returned with every download
 
 ### Infrastructure
 - **Docker Compose** — single-command deployment of all services
 - **PostgreSQL** — structured metadata with ACID guarantees
 - **MinIO** — battle-tested S3-compatible object storage backend
-- **1,000+ concurrent operations** supported
+- **1,000 concurrent clients** in the [load test](#load-test)
 
 ## 🚀 Quick Start
 
@@ -112,20 +111,46 @@ curl -X POST http://localhost:8001/buckets/my-bucket/objects/hello.txt/presign \
 | **Metadata DB** | PostgreSQL | Bucket & object metadata |
 | **Blob Store** | MinIO | S3-compatible binary storage |
 | **Auth** | API Keys + HMAC | Access control & presigned URLs |
-| **Integrity** | SHA-256 | Content validation |
+| **Integrity** | SHA-256 | Content checksums |
 | **Deployment** | Docker Compose | Container orchestration |
 
 ## Load Test
 
-The 1,000-concurrent-operations figure is a project-reported result. The
-repository includes a k6 scenario that recreates the stated concurrency target:
+Measured with 1,000 clients active at once, each uploading, downloading, inspecting
+and sharing its own 64 KB objects, with about a second between actions. Every download
+was checked against its SHA-256.
+
+| | Before | After |
+|---|---|---|
+| Failed requests | 1,000 of 1,396 (server froze) | **0 of 44,731** |
+| Requests per second | – | **866** |
+| Response time, median | – | **166 ms** |
+| Response time, p95 | – | **586 ms** |
+| Corrupted downloads | – | **0** |
+| Break-in attempts refused | – | **5,100 of 5,100** |
+
+Break-in attempts are requests with no key, a wrong key, a forged signature, an
+extended expiry, or a download link used to delete.
+
+The first load test exposed these problems, all fixed:
+
+- **Freeze:** between 100 and 200 clients, the server stopped answering until it was
+  restarted. Requests waiting for a database connection held every thread, while the
+  requests that had the connections needed a thread to finish. Uploads made it worse
+  by blocking the event loop. Requests now queue before they take either, and uploads
+  run in threads.
+- **Broken downloads:** 7 of 157 downloads failed when the object was being
+  overwritten, because the size and checksum came from the database and the bytes from
+  MinIO. Both now come from MinIO.
+- **Capacity:** the API now runs four processes and allows more open connections.
+
+"After" is the middle of three runs. Everything, including the load generator, ran in
+one 10-CPU, 12 GB Docker VM on an Apple M5 Pro laptop, so this is a local result, not
+a production one. To reproduce it with [k6](https://k6.io):
 
 ```bash
 S3LITE_API_KEY=your-api-key k6 run benchmarks/load.js
 ```
-
-Commit the generated k6 summary alongside the environment details before using
-the figure as independently reproducible benchmark evidence.
 
 ## 📁 Project Structure
 
@@ -159,7 +184,7 @@ source .venv/bin/activate
 pip install -r requirements.txt -r requirements-dev.txt
 ruff check app tests
 ruff format --check app tests
-pytest
+pytest   # set TEST_DATABASE_URL to an empty Postgres to run the concurrency tests too
 ```
 
 GitHub Actions runs the same lint and test commands on Python 3.12 and 3.14.
